@@ -24,6 +24,7 @@ import logging
 import os
 import sys
 import threading
+from datetime import datetime
 from typing import Any
 
 from ecl_api import ECL, ECLEntry
@@ -220,6 +221,73 @@ def search_entries(
         limit=limit,
     )
     return [_with_url(e) for e in found] if isinstance(found, list) else found
+
+
+_ECL_TIME_FORMAT = "%m/%d/%Y %H:%M:%S"
+_START_FORMS = {"start shift", "begin shift"}
+_END_FORMS = {"end shift"}
+
+
+def _form_kind(form: Any) -> str | None:
+    name = str(form or "").strip().lower().replace("_", " ")
+    if name in _START_FORMS:
+        return "start"
+    if name in _END_FORMS:
+        return "end"
+    return None
+
+
+def current_shifter(entries: list[dict[str, Any]], domain: str) -> dict[str, Any]:
+    """Who is signed in to the shift: the author whose latest start-shift /
+    end-shift entry is a start, taking the most recent such start. Entries are
+    as ecl_search_entries returns them; ones without an author, a parseable
+    timestamp or a shift form are ignored."""
+    latest: dict[str, tuple[datetime, str, dict[str, Any]]] = {}
+    for e in entries:
+        kind = _form_kind(e.get("form"))
+        author = e.get("author")
+        if kind is None or not author:
+            continue
+        try:
+            when = datetime.strptime(str(e.get("timestamp")).strip(), _ECL_TIME_FORMAT)
+        except ValueError:
+            continue
+        if author not in latest or when >= latest[author][0]:
+            latest[author] = (when, kind, e)
+    started = [(w, a, e) for a, (w, k, e) in latest.items() if k == "start"]
+    if not started:
+        return {"username": None, "reason": "no one is signed in to a shift in the searched window"}
+    _, author, entry = max(started, key=lambda t: t[0])
+    return {
+        "username": author,
+        "email": f"{author}@{domain}",
+        "started": entry.get("timestamp"),
+        "entry_id": entry.get("id"),
+        "url": entry.get("url"),
+    }
+
+
+@mcp.tool(name="ecl_current_shifter")
+@_wrap
+def current_shifter_tool(category: str = "Shift", within: str = "24hours") -> dict[str, Any]:
+    """Who is on shift right now: signed in with a start-shift form and not
+    yet signed out, within the last `within` ("<n>hours", "<n>days", ...).
+
+    Entries of `category` and its subcategories (e.g. "Shift/Shift summary",
+    where end-shift forms can land) are considered. Returns {username, email,
+    started, entry_id, url}, or {username: None, reason} if nobody is. The
+    email domain comes from ECL_SHIFT_EMAIL_DOMAIN (default fnal.gov).
+    """
+    found = _get_ecl().search(after=within, limit=300)
+    if not isinstance(found, list):
+        raise ValueError(f"unexpected search result: {found!r}")
+    prefix = category + "/"
+    kept = [
+        _with_url(e) for e in found
+        if isinstance(e, dict) and (not category or e.get("category") == category
+                                    or str(e.get("category") or "").startswith(prefix))
+    ]
+    return current_shifter(kept, os.environ.get("ECL_SHIFT_EMAIL_DOMAIN") or "fnal.gov")
 
 
 @mcp.tool(name="ecl_search_entry_ids")
